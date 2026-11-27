@@ -61,7 +61,8 @@ fun App() {
     val found = f.found
     val inFastboot = found?.mode == Mode.FASTBOOT
     val inAdb = found?.mode == Mode.ADB
-    val isFrankel = f.info["product"] == Safety.DEVICE
+    val dev = f.device
+    val isFrankel = dev != null
 
     var pickTarget by remember { mutableStateOf<String?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -93,8 +94,8 @@ fun App() {
             item { ConnectionCard() }
 
             item {
-                StepCard(1, "Flash partitions", "Fastboot · current slot only", enabled = inFastboot && isFrankel) {
-                    f.parts.forEach { row ->
+                StepCard(1, "Flash partitions", "${dev?.name ?: "Fastboot"} · current slot only", enabled = inFastboot && isFrankel) {
+                    f.parts.filter { dev == null || it.name in dev.partitions }.forEach { row ->
                         FileRow(row.name, row.file, onPick = { pick(row.name) }, onClear = { row.file = null }, enabled = !f.busy)
                     }
                     Spacer(Modifier.height(8.dp))
@@ -126,7 +127,7 @@ fun App() {
             item {
                 StepCard(4, "Install ROM", "ADB sideload", enabled = inAdb) {
                     FileRow("ROM zip", f.rom, onPick = { pick("rom") }, onClear = { f.rom = null }, enabled = !f.busy)
-                    Hint("On the Pixel: Apply update → Apply from ADB. bitFlash checks the zip is for frankel and Android 17+ before sending a single byte.")
+                    Hint("On the Pixel: Apply update → Apply from ADB. bitFlash checks the zip is for this exact Pixel and Android 17+ before installing.")
                     Spacer(Modifier.height(10.dp))
                     PillButton("Send ROM", enabled = inAdb && f.rom != null && !f.busy) { f.sideload(f.rom, isRom = true) }
                 }
@@ -187,7 +188,7 @@ fun App() {
 private fun Header() {
     Column(Modifier.padding(top = 24.dp, bottom = 8.dp, start = 8.dp)) {
         Text("bitFlash", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Bold)
-        Text("Flash your Pixel 10 from this phone. No PC.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("Flash a Pixel 10, 10 Pro, 10 Pro XL or 6a from this phone. No PC.", color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -198,9 +199,9 @@ private fun ConnectionCard() {
     val (title, sub, color) = when {
         f.waitingPermission -> Triple("Allow USB access", "Tap OK on the prompt on this phone", MaterialTheme.colorScheme.tertiaryContainer)
         found == null -> Triple("No Pixel connected", "USB-C to USB-C cable. Hold Power + Vol Down on the Pixel for fastboot.", MaterialTheme.colorScheme.surfaceContainerHigh)
-        found.mode == Mode.FASTBOOT && f.info["product"] != null && f.info["product"] != Safety.DEVICE ->
-            Triple("Not a Pixel 10", "product=${f.info["product"]} — bitFlash won't write to it", MaterialTheme.colorScheme.errorContainer)
-        found.mode == Mode.FASTBOOT -> Triple("Fastboot", "Pixel 10 connected", MaterialTheme.colorScheme.primaryContainer)
+        found.mode == Mode.FASTBOOT && f.info["product"] != null && f.device == null ->
+            Triple("Unsupported phone", "product=${f.info["product"]} — bitFlash won't write to it", MaterialTheme.colorScheme.errorContainer)
+        found.mode == Mode.FASTBOOT -> Triple("Fastboot", "${f.device?.name ?: "Pixel"} connected", MaterialTheme.colorScheme.primaryContainer)
         else -> Triple("Recovery / ADB", "Ready for sideload when the Pixel is on 'Apply from ADB'", MaterialTheme.colorScheme.secondaryContainer)
     }
     Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = color)) {

@@ -1,6 +1,6 @@
 # bitFlash
 
-Flash a Pixel 10 (frankel) from another Android phone over USB-C. No PC.
+Flash a Pixel 10 (frankel), 10 Pro (blazer), 10 Pro XL (mustang) or 6a (bluejay) from another Android phone over USB-C. No PC.
 
 Made by Alex Desrosier for bitDroid.
 
@@ -13,8 +13,8 @@ Made by Alex Desrosier for bitDroid.
 6. Reboot
 
 ## Brick guards (hard-coded, no override)
-- Only writes to a device reporting `product=frankel`
-- Only the six partitions above can be flashed. Bootloader, radio, firmware, erase, format, oem and set_active are refused
+- Only writes to a supported device (frankel, blazer, mustang, bluejay), each with its own partition list
+- Only that device's boot-chain partitions can be flashed (6a: boot, dtbo, vendor_boot, vbmeta). Bootloader, radio, firmware, erase, format, oem and set_active are refused
 - Every image header is checked against its partition before anything is written
-- ROM zips are refused unless their metadata says `pre-device=frankel` and Android 17+ (anti-rollback)
+- ROM zips are refused unless their metadata matches the connected phone (read from recovery) and Android 17+ (anti-rollback)
 - Never locks the bootloader unless you type `LOCK MY PIXEL` in Danger zone

@@ -11,14 +11,25 @@ import java.util.zip.Inflater
  */
 object Safety {
 
-    /** The only phone bitFlash will write to. */
-    const val DEVICE = "frankel"
+    /**
+     * One profile per supported phone. A phone not in this map can't be written to at all.
+     * minSdk 37 = Android 17: older ROMs are blocked (anti-rollback brick risk).
+     */
+    class DeviceProfile(val codename: String, val name: String, val partitions: List<String>, val minSdk: Int)
 
-    /** Android 17. Anything older on an Android 17 phone = anti-rollback brick risk. */
-    const val MIN_SDK = 37
+    private val PIXEL10_PARTS = listOf("boot", "init_boot", "dtbo", "vendor_boot", "vendor_kernel_boot", "vbmeta")
 
-    /** The only partitions bitFlash can flash. Never bootloader / radio / firmware. */
-    val ALLOWED = listOf("boot", "init_boot", "dtbo", "vendor_boot", "vendor_kernel_boot", "vbmeta")
+    val DEVICES: Map<String, DeviceProfile> = listOf(
+        DeviceProfile("frankel", "Pixel 10", PIXEL10_PARTS, 37),
+        DeviceProfile("blazer", "Pixel 10 Pro", PIXEL10_PARTS, 37),
+        DeviceProfile("mustang", "Pixel 10 Pro XL", PIXEL10_PARTS, 37),
+        DeviceProfile("bluejay", "Pixel 6a", listOf("boot", "dtbo", "vendor_boot", "vbmeta"), 37),
+    ).associateBy { it.codename }
+
+    fun profile(codename: String?): DeviceProfile? = codename?.let { DEVICES[it.trim()] }
+
+    /** Union of every device's partitions. Never bootloader / radio / firmware. */
+    val ALLOWED: List<String> = DEVICES.values.flatMap { it.partitions }.distinct()
 
     fun isAllowedTarget(target: String): Boolean {
         val base = target.removeSuffix("_a").removeSuffix("_b")
@@ -46,7 +57,7 @@ object Safety {
      * and refuses ROMs for another device or older than Android 17.
      * Returns null if safe, or the reason it's blocked.
      */
-    fun checkRomZip(ch: FileChannel, size: Long): String? {
+    fun checkRomZip(ch: FileChannel, size: Long, dev: DeviceProfile): String? {
         val meta = try { readZipEntry(ch, size, "META-INF/com/android/metadata") }
                    catch (e: Exception) { return "Couldn't read this zip (${e.message}). Is it a ROM zip?" }
             ?: return "This zip has no ROM metadata, so bitFlash can't prove it's safe. Is it a ROM zip?"
@@ -54,13 +65,13 @@ object Safety {
             .mapNotNull { l -> l.indexOf('=').takeIf { it > 0 }?.let { l.substring(0, it).trim() to l.substring(it + 1).trim() } }
             .toMap()
         val device = props["pre-device"] ?: ""
-        if (device.split(',').none { it.trim() == DEVICE }) {
-            return "This ROM is for '${device.ifBlank { "unknown" }}', not your Pixel 10 ($DEVICE). Blocked."
+        if (device.split(',').none { it.trim() == dev.codename }) {
+            return "This ROM is for '${device.ifBlank { "unknown" }}', not your ${dev.name} (${dev.codename}). Blocked."
         }
         val sdk = props["post-sdk-level"]?.toIntOrNull()
             ?: return "This ROM doesn't say its Android version, so bitFlash won't risk it."
-        if (sdk < MIN_SDK) {
-            return "This ROM is Android SDK $sdk — older than Android 17 (SDK $MIN_SDK). That's the anti-rollback brick. Blocked."
+        if (sdk < dev.minSdk) {
+            return "This ROM is Android SDK $sdk — older than Android 17 (SDK ${dev.minSdk}). That's the anti-rollback brick. Blocked."
         }
         return null
     }

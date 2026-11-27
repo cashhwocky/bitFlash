@@ -47,6 +47,9 @@ object Flasher {
     var progress by mutableStateOf<Float?>(null); private set
     val logLines = mutableStateListOf<String>()
     val parts = Safety.ALLOWED.map { PartRow(it) }
+
+    /** Profile of the phone currently in fastboot, if supported. */
+    val device: Safety.DeviceProfile? get() = Safety.profile(info["product"])
     var error by mutableStateOf<String?>(null)
     var progressDetail by mutableStateOf(""); private set
     var rom by mutableStateOf<PickedFile?>(null)
@@ -146,12 +149,18 @@ object Flasher {
         return PickedFile(uri, name, size)
     }
 
-    /** Device must be a Pixel 10 (frankel). No override. */
-    private fun requireFrankel(fb: Fastboot) {
+    /** Last device seen in fastboot, used to double-check sideloads. */
+    @Volatile private var lastProduct: String? = null
+
+    /** Device must be one of the supported Pixels. No override. */
+    private fun requireSupported(fb: Fastboot): Safety.DeviceProfile {
         val product = fb.getvar("product")
-        if (product != Safety.DEVICE) throw SecurityException(
-            "This phone reports '${product.ifBlank { "unknown" }}', not Pixel 10 (${Safety.DEVICE}). bitFlash won't flash it."
+        val p = Safety.profile(product) ?: throw SecurityException(
+            "This phone reports '${product.ifBlank { "unknown" }}'. bitFlash only supports " +
+                Safety.DEVICES.values.joinToString { "${it.name} (${it.codename})" } + "."
         )
+        lastProduct = p.codename
+        return p
     }
 
     // ---- fastboot actions ----
@@ -165,9 +174,10 @@ object Flasher {
                 m[v] = fb.getvar(v)
             }
             main.post { info.clear(); info.putAll(m) }
-            val ok = m["product"] == Safety.DEVICE
-            log(if (ok) "Pixel 10 (frankel) · slot ${m["current-slot"]} · unlocked=${m["unlocked"]}"
-                else "⚠ This isn't a Pixel 10 (product=${m["product"]}). Flashing is disabled for it.")
+            val dev = Safety.profile(m["product"])
+            if (dev != null) lastProduct = dev.codename
+            log(if (dev != null) "${dev.name} (${dev.codename}) · slot ${m["current-slot"]} · unlocked=${m["unlocked"]}"
+                else "⚠ Unsupported phone (product=${m["product"]}). Flashing is disabled for it.")
         }
     }
 
@@ -177,7 +187,7 @@ object Flasher {
         open(Mode.FASTBOOT).use { t ->
             val fb = Fastboot(t, ::log)
             fb.ping()
-            requireFrankel(fb)
+            val dev = requireSupported(fb)
             if (fb.getvar("unlocked") != "yes") throw SecurityException("Bootloader is locked. Unlock it first; bitFlash won't flash a locked phone.")
             val slot = fb.getvar("current-slot")
             val maxDl = fb.maxDownloadSize()
@@ -185,6 +195,7 @@ object Flasher {
             // Check EVERY file before writing ANYTHING.
             for (row in chosen) {
                 val f = row.file!!
+                if (row.name !in dev.partitions) throw SecurityException("${dev.name} has no '${row.name}' partition for bitFlash to flash. Clear it.")
                 if (f.size <= 0) throw IOException("${f.name}: can't read size.")
                 if (f.size > maxDl) throw IOException("${f.name} is too big for one fastboot download.")
                 val head = ByteArray(16)
@@ -223,7 +234,7 @@ object Flasher {
         open(Mode.FASTBOOT).use { t ->
             val fb = Fastboot(t, ::log)
             fb.ping()
-            requireFrankel(fb)
+            requireSupported(fb)
             fb.allowLockOnce = true
             fb.command("flashing lock")
             log("Lock requested. Confirm on the Pixel with the volume + power keys.")
@@ -238,16 +249,22 @@ object Flasher {
             // pfd owns the fd; the stream doesn't, so only pfd closes it.
             FileInputStream(pfd.fileDescriptor).channel.let { ch ->
                 val size = if (pfd.statSize > 0) pfd.statSize else file.size
-                if (isRom) {
-                    Safety.checkRomZip(ch, size)?.let { throw SecurityException(it) }
-                    log("ROM zip checked: built for frankel, Android 17+ ✓")
-                }
                 open(Mode.ADB).use { t ->
                     val adb = Adb(t, key, ::log)
                     adb.connect { log("Tap Allow on the Pixel's USB debugging prompt.") }
                     if (!adb.banner.startsWith("sideload")) throw IOException(
                         "Pixel isn't in sideload. In recovery: Apply update → Apply from ADB."
                     )
+                    // Which phone is this? Recovery says so in its banner.
+                    val fromBanner = Regex("ro\\.product\\.device=([^;]+)").find(adb.banner)?.groupValues?.get(1)
+                    val dev = Safety.profile(fromBanner ?: lastProduct) ?: throw SecurityException(
+                        if (fromBanner != null) "This phone is '$fromBanner', which bitFlash doesn't support."
+                        else "bitFlash can't tell which Pixel this is. Plug it in while in fastboot once first, then come back to sideload."
+                    )
+                    if (isRom) {
+                        Safety.checkRomZip(ch, size, dev)?.let { throw SecurityException(it) }
+                        log("ROM zip checked: built for ${dev.codename}, Android 17+ ✓")
+                    }
                     log("Sending ${file.name}…")
                     val label = if (isRom) "ROM" else "GApps"
                     val ok = adb.sideload(ch, size) { p ->
