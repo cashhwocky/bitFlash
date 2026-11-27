@@ -1,5 +1,6 @@
 package com.bitdroid.flash
 
+import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import org.tukaani.xz.XZInputStream
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -14,7 +15,7 @@ import java.security.MessageDigest
 /**
  * Reads Google's OTA payload.bin (update_engine format) and pulls single partition
  * images out of it, checking every SHA-256 hash Google put in the OTA.
- * Only full-OTA operations are supported (REPLACE, REPLACE_XZ, ZERO, DISCARD).
+ * Only full-OTA operations are supported (REPLACE, REPLACE_BZ, REPLACE_XZ, ZERO, DISCARD).
  */
 object Payload {
     private const val REPLACE = 0
@@ -128,7 +129,7 @@ object Payload {
                         raf.seek(e[0] * bs)
                         repeat(e[1].toInt()) { raf.write(zero) }
                     }
-                    REPLACE, REPLACE_XZ -> {
+                    REPLACE, REPLACE_BZ, REPLACE_XZ -> {
                         if (op.dataLength <= 0 || op.dataLength > 256L * 1024 * 1024) throw IOException("Bad OTA data block")
                         val raw = ByteArray(op.dataLength.toInt())
                         readAt(ch, m.dataStart + op.dataOffset, raw.size).get(raw)
@@ -136,7 +137,11 @@ object Payload {
                             if (!MessageDigest.getInstance("SHA-256").digest(raw).contentEquals(expected))
                                 throw IOException("OTA data for '$name' is corrupted (hash mismatch). Re-download the OTA.")
                         }
-                        val data = if (op.type == REPLACE) raw else XZInputStream(ByteArrayInputStream(raw)).use { it.readBytes() }
+                        val data = when (op.type) {
+                            REPLACE -> raw
+                            REPLACE_BZ -> BZip2CompressorInputStream(ByteArrayInputStream(raw), true).use { it.readBytes() }
+                            else -> XZInputStream(ByteArrayInputStream(raw)).use { it.readBytes() }
+                        }
                         var o = 0
                         for (e in op.dst) {
                             val len = minOf(e[1] * bs, (data.size - o).toLong()).toInt()
@@ -146,7 +151,6 @@ object Payload {
                             o += len
                         }
                     }
-                    REPLACE_BZ -> throw IOException("This OTA packs '$name' with bzip2, which bitFlash can't unpack yet.")
                     else -> throw IOException("'$name' uses a delta update (op ${op.type}). Use the FULL OTA, not an incremental one.")
                 }
                 progress((i + 1f) / part.ops.size)

@@ -43,6 +43,11 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
+    packaging {
+        resources {
+            excludes += setOf("META-INF/versions/**", "META-INF/LICENSE*", "META-INF/NOTICE*", "META-INF/DEPENDENCIES")
+        }
+    }
 }
 
 dependencies {
@@ -54,4 +59,5 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.tukaani:xz:1.10") // unpacks Google's OTA payload for Back to Stock
+    implementation("org.apache.commons:commons-compress:1.21") // bzip2 parts of Google's OTA (no extra deps)
 }
