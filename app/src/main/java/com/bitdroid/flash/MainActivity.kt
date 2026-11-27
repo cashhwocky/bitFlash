@@ -72,6 +72,7 @@ fun App() {
             when (tgt) {
                 "rom" -> f.rom = pf
                 "gapps" -> f.gapps = pf
+                "stock" -> { f.stock = pf; f.checkStock() }
                 else -> f.parts.firstOrNull { it.name == tgt }?.file = pf
             }
         }
@@ -129,7 +130,7 @@ fun App() {
                     FileRow("ROM zip", f.rom, onPick = { pick("rom") }, onClear = { f.rom = null }, enabled = !f.busy)
                     Hint("On the Pixel: Apply update → Apply from ADB. bitFlash checks the zip is for this exact Pixel and Android 17+ before installing.")
                     Spacer(Modifier.height(10.dp))
-                    PillButton("Send ROM", enabled = inAdb && f.rom != null && !f.busy) { f.sideload(f.rom, isRom = true) }
+                    PillButton("Send ROM", enabled = inAdb && f.rom != null && !f.busy) { f.sideload(f.rom, "rom") }
                 }
             }
 
@@ -138,7 +139,7 @@ fun App() {
                     Hint("First on the Pixel: Advanced → Reboot to recovery (so GApps land on the new slot). Then Apply update → Apply from ADB. If it says 'Signature verification failed', tap Yes.")
                     FileRow("GApps zip", f.gapps, onPick = { pick("gapps") }, onClear = { f.gapps = null }, enabled = !f.busy)
                     Spacer(Modifier.height(10.dp))
-                    PillButton("Send GApps", enabled = inAdb && f.gapps != null && !f.busy) { f.sideload(f.gapps, isRom = false) }
+                    PillButton("Send GApps", enabled = inAdb && f.gapps != null && !f.busy) { f.sideload(f.gapps, "gapps") }
                 }
             }
 
@@ -151,6 +152,12 @@ fun App() {
                 }
             }
 
+            item {
+                BackToStock(
+                    inFastboot = inFastboot, inAdb = inAdb, supported = isFrankel,
+                    onPick = { pick("stock") }
+                )
+            }
             item { LogCard() }
             item { DangerZone(enabled = inFastboot && isFrankel && !f.busy) }
             item { Spacer(Modifier.height(24.dp)) }
@@ -322,6 +329,62 @@ private fun LogCard() {
             Spacer(Modifier.height(8.dp))
             lines.takeLast(60).forEach {
                 Text(it, fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 16.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun BackToStock(inFastboot: Boolean, inAdb: Boolean, supported: Boolean, onPick: () -> Unit) {
+    val f = Flasher
+    val ctx = LocalContext.current
+    var open by remember { mutableStateOf(false) }
+    val codename = f.device?.codename ?: "frankel"
+    val stockOk = f.stockInfo?.startsWith("✓") == true
+    Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+        Column(Modifier.padding(20.dp).animateContentSize()) {
+            Row(Modifier.fillMaxWidth().clickable { open = !open }, verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Back to stock", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text("Official Google Android, installed by Google's own installer", style = MaterialTheme.typography.bodySmall)
+                }
+                Text(if (open) "Hide" else "Show")
+            }
+            if (open) {
+                Spacer(Modifier.height(10.dp))
+                Hint("1. Download the newest FULL OTA for your Pixel from Google. Always pick the top (newest) one: older builds are the anti-rollback brick.")
+                OutlinedButton(
+                    onClick = {
+                        try {
+                            ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse("https://developers.google.com/android/ota#$codename"))
+                                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                        } catch (_: Exception) {}
+                    },
+                    shape = RoundedCornerShape(50), modifier = Modifier.fillMaxWidth()
+                ) { Text("Open Google's OTA page ($codename)") }
+                Spacer(Modifier.height(6.dp))
+                FileRow("Stock OTA zip", f.stock, onPick = onPick, onClear = { f.stock = null }, enabled = !f.busy)
+                f.stockInfo?.let {
+                    Text(it, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium,
+                        color = if (stockOk) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(vertical = 4.dp))
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Hint("2. Pixel in fastboot: put stock recovery on it. bitFlash unpacks Google's boot images from the OTA (checking Google's hashes) and flashes only the safe boot partitions.")
+                PillButton("Flash stock recovery", enabled = inFastboot && supported && stockOk && !f.busy) { f.flashStockRecovery() }
+                Spacer(Modifier.height(8.dp))
+                PillButton("Reboot to recovery", enabled = inFastboot && !f.busy) { f.rebootFastboot("recovery") }
+                Hint("Stock recovery shows \"No command\". Hold Power and tap Volume Up once to open the menu, then pick \"Apply update from ADB\".")
+
+                Spacer(Modifier.height(8.dp))
+                Hint("3. Install stock. Google's installer writes everything (bootloader and radio too) and refuses downgrades by itself.")
+                PillButton("Install stock Android", enabled = inAdb && stockOk && !f.busy) { f.sideload(f.stock, "stock") }
+
+                Spacer(Modifier.height(8.dp))
+                Hint("4. When it says it finished: \"Wipe data/factory reset\" → \"Factory data reset\" (needed when coming from a custom ROM), then \"Reboot system now\". First boot takes a few minutes.")
+                Hint("Relocking the bootloader is optional and only safe once stock boots fine. It's in Danger zone and wipes the phone again.")
             }
         }
     }

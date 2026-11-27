@@ -54,6 +54,8 @@ object Flasher {
     var progressDetail by mutableStateOf(""); private set
     var rom by mutableStateOf<PickedFile?>(null)
     var gapps by mutableStateOf<PickedFile?>(null)
+    var stock by mutableStateOf<PickedFile?>(null)
+    var stockInfo by mutableStateOf<String?>(null); private set
 
     fun init(context: Context) {
         if (started) return
@@ -225,6 +227,102 @@ object Flasher {
         }
     }
 
+    // ---- back to stock
+
+    /** Reads the OTA's metadata and tells you what it is (or why it's blocked). */
+    fun checkStock() = op("Checking OTA") {
+        val file = stock ?: throw IOException("Pick Google's OTA zip first.")
+        main.post { stockInfo = "Checking…" }
+        try {
+            ctx.contentResolver.openFileDescriptor(file.uri, "r")!!.use { pfd ->
+                val ch = FileInputStream(pfd.fileDescriptor).channel
+                val size = if (pfd.statSize > 0) pfd.statSize else file.size
+                val dev = otaDevice(ch, size)
+                val info = Safety.checkStockOta(ch, size, dev)
+                val msg = "✓ ${dev.name} · ${info.build} · security patch ${info.patch}"
+                main.post { stockInfo = msg }
+                log("Stock OTA OK: $msg")
+            }
+        } catch (e: Exception) {
+            main.post { stockInfo = "⛔ ${e.message}" }
+            throw e
+        }
+    }
+
+    private fun otaDevice(ch: java.nio.channels.FileChannel, size: Long): Safety.DeviceProfile {
+        val props = Safety.readMetadata(ch, size) ?: throw SecurityException("This isn't an OTA zip.")
+        val pre = (props["pre-device"] ?: "").split(',').map { it.trim() }
+        return pre.firstNotNullOfOrNull { Safety.profile(it) }
+            ?: throw SecurityException("This OTA is for '${pre.joinToString()}', which bitFlash doesn't support.")
+    }
+
+    /**
+     * Step 1 of Back to Stock: pull Google's stock boot images out of the OTA
+     * (every hash checked) and flash them, so the Pixel gets stock recovery.
+     * Only touches the same safe boot partitions as normal flashing.
+     */
+    fun flashStockRecovery() = op("Unpacking stock recovery") {
+        val file = stock ?: throw IOException("Pick Google's OTA zip first.")
+        val dir = java.io.File(ctx.cacheDir, "stock").apply { deleteRecursively(); mkdirs() }
+        try {
+            val images = LinkedHashMap<String, java.io.File>()
+            var otaDev: Safety.DeviceProfile? = null
+            ctx.contentResolver.openFileDescriptor(file.uri, "r")!!.use { pfd ->
+                val ch = FileInputStream(pfd.fileDescriptor).channel
+                val size = if (pfd.statSize > 0) pfd.statSize else file.size
+                val dev = otaDevice(ch, size)
+                otaDev = dev
+                val info = Safety.checkStockOta(ch, size, dev)
+                log("Stock OTA: ${info.build} · patch ${info.patch}")
+                val loc = Safety.locateZipEntry(ch, size, "payload.bin") ?: throw IOException("No payload.bin in this zip.")
+                val m = Payload.read(ch, loc.dataPos)
+                val wanted = dev.partitions.filter { m.parts.containsKey(it) }
+                if ("boot" !in wanted || "vendor_boot" !in wanted)
+                    throw IOException("This OTA is missing boot or vendor_boot, so it can't give you stock recovery.")
+                wanted.forEachIndexed { i, name ->
+                    log("Unpacking $name…")
+                    val out = java.io.File(dir, "$name.img")
+                    Payload.extract(ch, m, name, out) { p -> setProgress((i + p) / wanted.size) }
+                    val head = ByteArray(16)
+                    FileInputStream(out).use { it.read(head) }
+                    Safety.checkImage(name, head)?.let { throw SecurityException("Unpacked $name looks wrong: $it") }
+                    images[name] = out
+                    log("   $name ✓ (${out.length() / (1024 * 1024)} MB, hash matches Google's)")
+                }
+            }
+
+            val dev = otaDev ?: throw IOException("Couldn't read the OTA.")
+            main.post { busyLabel = "Flashing stock recovery"; progress = 0f }
+            open(Mode.FASTBOOT).use { t ->
+                val fb = Fastboot(t, ::log)
+                fb.ping()
+                val connected = requireSupported(fb)
+                if (connected.codename != dev.codename)
+                    throw SecurityException("This OTA is for ${dev.name}, but a ${connected.name} is plugged in. Blocked.")
+                if (fb.getvar("unlocked") != "yes") throw SecurityException("Bootloader is locked; this step needs it unlocked.")
+                val slot = fb.getvar("current-slot")
+                val maxDl = fb.maxDownloadSize()
+                images.values.forEach { if (it.length() > maxDl) throw IOException("${it.name} is too big for one fastboot download.") }
+                var i = 0
+                for ((name, img) in images) {
+                    val target = if (fb.getvar("has-slot:$name") == "yes" && slot.isNotEmpty()) "${name}_$slot" else name
+                    if (!Safety.isAllowedTarget(target)) throw SecurityException("Refusing $target")
+                    log("→ stock $name → $target")
+                    val idx = i
+                    FileInputStream(img).use { s ->
+                        fb.download(img.length(), s) { sent -> setProgress((idx + sent.toFloat() / img.length()) / images.size) }
+                    }
+                    fb.flash(target)
+                    log("   flashed $target ✓")
+                    i++
+                }
+            }
+            log("Stock recovery is on. Next: Reboot to recovery.")
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     fun rebootFastboot(kind: String) = op("Rebooting") {
         open(Mode.FASTBOOT).use { t -> Fastboot(t, ::log).reboot(kind) }
         log("Rebooting to ${if (kind == "system") "Android" else kind}…")
@@ -243,8 +341,10 @@ object Flasher {
 
     // ---- recovery actions ----
 
-    fun sideload(file: PickedFile?, isRom: Boolean) = op(if (isRom) "Installing ROM" else "Installing GApps") {
-        if (file == null) throw IOException("Pick the ${if (isRom) "ROM" else "GApps"} zip first.")
+    /** kind = "rom" | "gapps" | "stock" */
+    fun sideload(file: PickedFile?, kind: String) = op(when (kind) { "rom" -> "Installing ROM"; "stock" -> "Installing stock Android"; else -> "Installing GApps" }) {
+        val label = when (kind) { "rom" -> "ROM"; "stock" -> "Stock"; else -> "GApps" }
+        if (file == null) throw IOException("Pick the $label zip first.")
         ctx.contentResolver.openFileDescriptor(file.uri, "r")!!.use { pfd ->
             // pfd owns the fd; the stream doesn't, so only pfd closes it.
             FileInputStream(pfd.fileDescriptor).channel.let { ch ->
@@ -261,12 +361,17 @@ object Flasher {
                         if (fromBanner != null) "This phone is '$fromBanner', which bitFlash doesn't support."
                         else "bitFlash can't tell which Pixel this is. Plug it in while in fastboot once first, then come back to sideload."
                     )
-                    if (isRom) {
-                        Safety.checkRomZip(ch, size, dev)?.let { throw SecurityException(it) }
-                        log("ROM zip checked: built for ${dev.codename}, Android 17+ ✓")
+                    when (kind) {
+                        "rom" -> {
+                            Safety.checkRomZip(ch, size, dev)?.let { throw SecurityException(it) }
+                            log("ROM zip checked: built for ${dev.codename}, Android 17+ ✓")
+                        }
+                        "stock" -> {
+                            val info = Safety.checkStockOta(ch, size, dev)
+                            log("Stock OTA checked: official Google build for ${dev.codename}, ${info.build} ✓")
+                        }
                     }
                     log("Sending ${file.name}…")
-                    val label = if (isRom) "ROM" else "GApps"
                     val ok = adb.sideload(ch, size) { p ->
                         main.post {
                             busyLabel = "$label · ${p.phase}"

@@ -58,12 +58,9 @@ object Safety {
      * Returns null if safe, or the reason it's blocked.
      */
     fun checkRomZip(ch: FileChannel, size: Long, dev: DeviceProfile): String? {
-        val meta = try { readZipEntry(ch, size, "META-INF/com/android/metadata") }
-                   catch (e: Exception) { return "Couldn't read this zip (${e.message}). Is it a ROM zip?" }
+        val props = try { readMetadata(ch, size) }
+                    catch (e: Exception) { return "Couldn't read this zip (${e.message}). Is it a ROM zip?" }
             ?: return "This zip has no ROM metadata, so bitFlash can't prove it's safe. Is it a ROM zip?"
-        val props = String(meta, Charsets.UTF_8).lines()
-            .mapNotNull { l -> l.indexOf('=').takeIf { it > 0 }?.let { l.substring(0, it).trim() to l.substring(it + 1).trim() } }
-            .toMap()
         val device = props["pre-device"] ?: ""
         if (device.split(',').none { it.trim() == dev.codename }) {
             return "This ROM is for '${device.ifBlank { "unknown" }}', not your ${dev.name} (${dev.codename}). Blocked."
@@ -76,7 +73,34 @@ object Safety {
         return null
     }
 
-    private fun readAt(ch: FileChannel, pos: Long, len: Int): ByteBuffer {
+    /** What bitFlash learned about a stock OTA zip. */
+    class StockInfo(val build: String, val patch: String, val sdk: Int, val timestamp: Long)
+
+    /**
+     * Back to Stock only accepts Google's own FULL OTA for this exact phone, Android 17+.
+     * Returns the info, or throws SecurityException with the reason it's blocked.
+     */
+    fun checkStockOta(ch: FileChannel, size: Long, dev: DeviceProfile): StockInfo {
+        val props = try { readMetadata(ch, size) } catch (e: Exception) { null }
+            ?: throw SecurityException("This isn't an OTA zip. Download the FULL OTA from Google's page.")
+        val device = props["pre-device"] ?: ""
+        if (device.split(',').none { it.trim() == dev.codename })
+            throw SecurityException("This OTA is for '${device.ifBlank { "unknown" }}', not your ${dev.name} (${dev.codename}). Blocked.")
+        val build = props["post-build"] ?: ""
+        if (!build.startsWith("google/")) throw SecurityException("This isn't an official Google build ($build). Back to Stock only takes Google's OTA.")
+        if (props.containsKey("pre-build")) throw SecurityException("This is an incremental update. Pick the FULL OTA image from Google's page.")
+        val sdk = props["post-sdk-level"]?.toIntOrNull() ?: throw SecurityException("This OTA doesn't say its Android version. Blocked.")
+        if (sdk < dev.minSdk) throw SecurityException("This stock build is Android SDK $sdk, older than Android 17. That's the anti-rollback brick. Blocked.")
+        if (locateZipEntry(ch, size, "payload.bin")?.method != 0) throw SecurityException("This zip has no payload.bin. Pick the FULL OTA.")
+        return StockInfo(
+            build = build.substringAfter(":").substringBefore("/").let { v -> "Android $v · " + build.split("/").getOrElse(3) { "" } },
+            patch = props["post-security-patch-level"] ?: "?",
+            sdk = sdk,
+            timestamp = props["post-timestamp"]?.toLongOrNull() ?: 0L,
+        )
+    }
+
+    fun readAt(ch: FileChannel, pos: Long, len: Int): ByteBuffer {
         val b = ByteBuffer.allocate(len).order(ByteOrder.LITTLE_ENDIAN)
         var p = pos
         while (b.hasRemaining()) {
@@ -88,7 +112,42 @@ object Safety {
         return b
     }
 
-    private fun readZipEntry(ch: FileChannel, size: Long, name: String): ByteArray? {
+    /** Where a file sits inside a zip. method 0 = stored, 8 = deflated. */
+    class ZipLoc(val method: Int, val compSize: Long, val uncompSize: Long, val dataPos: Long)
+
+    fun readZipEntry(ch: FileChannel, size: Long, name: String): ByteArray? {
+        val loc = locateZipEntry(ch, size, name) ?: return null
+        if (loc.uncompSize > 1_000_000 || loc.compSize > 1_000_000) throw IOException("metadata too large")
+        val raw = ByteArray(loc.compSize.toInt())
+        readAt(ch, loc.dataPos, loc.compSize.toInt()).get(raw)
+        return when (loc.method) {
+            0 -> raw
+            8 -> {
+                val inf = Inflater(true)
+                inf.setInput(raw)
+                val out = ByteArray(loc.uncompSize.toInt())
+                var got = 0
+                while (got < out.size && !inf.finished()) {
+                    val n = inf.inflate(out, got, out.size - got)
+                    if (n == 0 && (inf.needsInput() || inf.needsDictionary())) break
+                    got += n
+                }
+                inf.end()
+                out.copyOf(got)
+            }
+            else -> throw IOException("unsupported compression")
+        }
+    }
+
+    /** Reads META-INF/com/android/metadata into key=value pairs (null if missing). */
+    fun readMetadata(ch: FileChannel, size: Long): Map<String, String>? {
+        val meta = readZipEntry(ch, size, "META-INF/com/android/metadata") ?: return null
+        return String(meta, Charsets.UTF_8).lines()
+            .mapNotNull { l -> l.indexOf('=').takeIf { it > 0 }?.let { l.substring(0, it).trim() to l.substring(it + 1).trim() } }
+            .toMap()
+    }
+
+    fun locateZipEntry(ch: FileChannel, size: Long, name: String): ZipLoc? {
         // End of central directory: in the last 64 KB + 22 bytes.
         val tailLen = minOf(size, 65_557L).toInt()
         val tailPos = size - tailLen
@@ -143,31 +202,11 @@ object Safety {
                     }
                     e += 4 + sz
                 }
-                if (uncompSize > 1_000_000 || compSize > 1_000_000) throw IOException("metadata too large")
                 val lh = readAt(ch, localOff, 30)
                 if (lh.getInt(0) != 0x04034b50) throw IOException("bad local header")
                 val lNameLen = lh.getShort(26).toInt() and 0xffff
                 val lExtraLen = lh.getShort(28).toInt() and 0xffff
-                val dataPos = localOff + 30 + lNameLen + lExtraLen
-                val raw = ByteArray(compSize.toInt())
-                readAt(ch, dataPos, compSize.toInt()).get(raw)
-                return when (method) {
-                    0 -> raw
-                    8 -> {
-                        val inf = Inflater(true)
-                        inf.setInput(raw)
-                        val out = ByteArray(uncompSize.toInt())
-                        var got = 0
-                        while (got < out.size && !inf.finished()) {
-                            val n = inf.inflate(out, got, out.size - got)
-                            if (n == 0 && (inf.needsInput() || inf.needsDictionary())) break
-                            got += n
-                        }
-                        inf.end()
-                        out.copyOf(got)
-                    }
-                    else -> throw IOException("unsupported compression")
-                }
+                return ZipLoc(method, compSize, uncompSize, localOff + 30 + lNameLen + lExtraLen)
             }
             p += 46 + nameLen + extraLen + commentLen
         }

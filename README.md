@@ -18,3 +18,10 @@ Made by Alex Desrosier for bitDroid.
 - Every image header is checked against its partition before anything is written
 - ROM zips are refused unless their metadata matches the connected phone (read from recovery) and Android 17+ (anti-rollback)
 - Never locks the bootloader unless you type `LOCK MY PIXEL` in Danger zone
+
+## Back to stock
+1. Download the newest **full OTA** for your Pixel from Google (bitFlash opens the right page).
+2. bitFlash checks it's an official `google/` build for your exact phone, a full OTA (not incremental), Android 17+.
+3. In fastboot it unpacks Google's stock boot images from the OTA's `payload.bin` (every SHA-256 verified) and flashes only the safe boot partitions → stock recovery.
+4. In stock recovery, it sideloads the same OTA. Google's own installer writes everything (incl. bootloader/radio) and refuses downgrades.
+5. Factory reset in recovery, reboot. Relocking is optional, in Danger zone.
