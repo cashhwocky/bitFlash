@@ -5,6 +5,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.math.BigInteger
+import java.util.BitSet
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
@@ -153,7 +154,13 @@ class Adb(private val t: UsbTransport, private val key: AdbKey, private val log:
     }
 
     /** adb sideload. Returns true if recovery said DONEDONE. */
-    fun sideload(ch: FileChannel, size: Long, progress: (Float) -> Unit): Boolean {
+    /**
+     * Live sideload progress. Recovery reads the zip in passes:
+     * pass 1 = verifying (whole file), pass 2 = installing (re-reads the payload).
+     */
+    class Progress(val phase: String, val fraction: Float, val bytesSent: Long, val bytesPerSec: Long)
+
+    fun sideload(ch: FileChannel, size: Long, progress: (Progress) -> Unit): Boolean {
         val local = 1
         sendMsg(OPEN, local, 0, "sideload-host:$size:$BLOCK\u0000".toByteArray())
         var remote = 0
@@ -163,10 +170,15 @@ class Adb(private val t: UsbTransport, private val key: AdbKey, private val log:
             if (m.cmd == CLSE) throw IOException("Pixel refused sideload. On the Pixel: Apply update → Apply from ADB.")
         }
         val buf = ByteBuffer.allocate(BLOCK)
-        var maxOffset = 0L
+        val totalBlocks = ((size + BLOCK - 1) / BLOCK).toInt()
+        val pass1 = BitSet(totalBlocks)
+        val pass2 = BitSet(totalBlocks)
+        var bytesSent = 0L
+        val t0 = System.nanoTime()
+        var lastReport = 0L
         while (true) {
             val req = String(readStream(8, local, remote, 600_000), Charsets.US_ASCII)
-            if (req == "DONEDONE") { progress(1f); closeQuietly(local, remote); return true }
+            if (req == "DONEDONE") { progress(Progress("Done", 1f, bytesSent, 0)); closeQuietly(local, remote); return true }
             if (req == "FAILFAIL") { closeQuietly(local, remote); return false }
             val block = req.trim().toLong()
             val off = block * BLOCK
@@ -187,8 +199,22 @@ class Adb(private val t: UsbTransport, private val key: AdbKey, private val log:
                 awaitOkay(local, remote, 60_000)
                 o += n
             }
-            if (off + len > maxOffset) maxOffset = off + len
-            progress((maxOffset.toDouble() / size).toFloat())
+            bytesSent += len
+            val b = block.toInt()
+            // Early re-reads (zip header/footer) during verify don't count as installing.
+            if (!pass1.get(b)) pass1.set(b)
+            else if (pass1.cardinality() >= totalBlocks * 9 / 10) pass2.set(b)
+            val now = System.nanoTime()
+            if (now - lastReport > 250_000_000L) {
+                lastReport = now
+                val secs = (now - t0) / 1e9
+                val speed = if (secs > 0) (bytesSent / secs).toLong() else 0L
+                val p = if (pass2.isEmpty)
+                    Progress("Verifying zip", pass1.cardinality().toFloat() / totalBlocks, bytesSent, speed)
+                else
+                    Progress("Installing", (pass2.cardinality().toFloat() / totalBlocks).coerceAtMost(0.99f), bytesSent, speed)
+                progress(p)
+            }
         }
     }
 

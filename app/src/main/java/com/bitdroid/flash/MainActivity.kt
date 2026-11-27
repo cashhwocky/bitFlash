@@ -300,7 +300,10 @@ private fun BusyBar() {
             Spacer(Modifier.height(10.dp))
             if (p != null) LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth().height(8.dp))
             else LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(8.dp))
-            Text("Don't unplug either phone.", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 8.dp))
+            if (f.progressDetail.isNotEmpty()) {
+                Text(f.progressDetail, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 8.dp))
+            }
+            Text("Don't unplug either phone. Verifying then installing a ROM takes 10–15 min.", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 8.dp))
         }
     }
 }

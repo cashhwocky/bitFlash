@@ -48,6 +48,7 @@ object Flasher {
     val logLines = mutableStateListOf<String>()
     val parts = Safety.ALLOWED.map { PartRow(it) }
     var error by mutableStateOf<String?>(null)
+    var progressDetail by mutableStateOf(""); private set
     var rom by mutableStateOf<PickedFile?>(null)
     var gapps by mutableStateOf<PickedFile?>(null)
 
@@ -112,7 +113,7 @@ object Flasher {
                 val m = e.message ?: e.javaClass.simpleName
                 log("✖ $m"); main.post { error = m }
             }
-            finally { main.post { busy = false; progress = null; busyLabel = "" } }
+            finally { main.post { busy = false; progress = null; busyLabel = ""; progressDetail = "" } }
         }
     }
 
@@ -248,13 +249,22 @@ object Flasher {
                         "Pixel isn't in sideload. In recovery: Apply update → Apply from ADB."
                     )
                     log("Sending ${file.name}…")
-                    val ok = adb.sideload(ch, size) { setProgress(it) }
+                    val label = if (isRom) "ROM" else "GApps"
+                    val ok = adb.sideload(ch, size) { p ->
+                        main.post {
+                            busyLabel = "$label · ${p.phase}"
+                            progress = p.fraction
+                            progressDetail = "${mb(p.bytesSent)} sent · ${mb(p.bytesPerSec)}/s · zip is ${mb(size)}"
+                        }
+                    }
                     log(if (ok) "Sent ✓ Watch the Pixel screen for 'Install completed'."
                         else "✖ Recovery reported a failure. Read the Pixel screen — don't reboot yet, ask first.")
                 }
             }
         }
     }
+
+    private fun mb(b: Long) = if (b >= 1L shl 30) "%.2f GB".format(b / (1L shl 30).toDouble()) else "${b / (1L shl 20)} MB"
 
     fun rebootFromRecovery() = op("Rebooting") {
         open(Mode.ADB).use { t ->
