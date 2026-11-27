@@ -90,7 +90,7 @@ class Adb(private val t: UsbTransport, private val key: AdbKey, private val log:
         for (b in data) sum += (b.toInt() and 0xff)
         h.putInt(cmd).putInt(a0).putInt(a1).putInt(data.size).putInt(sum).putInt(cmd.inv())
         t.write(h.array())
-        if (data.isNotEmpty()) t.write(data)
+        if (data.isNotEmpty()) { t.write(data); t.zlpIfNeeded(data.size) }
     }
 
     private fun readMsg(timeout: Int): Msg {

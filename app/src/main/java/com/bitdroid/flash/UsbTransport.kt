@@ -32,7 +32,7 @@ fun scanUsb(um: UsbManager): Found? {
 class UsbTransport(private val conn: UsbDeviceConnection, private val iface: UsbInterface) : Closeable {
     private val epIn: UsbEndpoint
     private val epOut: UsbEndpoint
-    private val maxChunk = if (Build.VERSION.SDK_INT >= 28) 256 * 1024 else 16 * 1024
+    private val maxChunk = 16 * 1024 // safest size for every phone's USB host
 
     init {
         var i: UsbEndpoint? = null
@@ -48,7 +48,7 @@ class UsbTransport(private val conn: UsbDeviceConnection, private val iface: Usb
         if (!conn.claimInterface(iface, true)) throw IOException("USB: couldn't claim the Pixel's interface")
     }
 
-    fun write(data: ByteArray, off: Int = 0, len: Int = data.size, timeout: Int = 20000) {
+    fun write(data: ByteArray, off: Int = 0, len: Int = data.size, timeout: Int = 5000) {
         var pos = off
         val end = off + len
         while (pos < end) {
@@ -56,6 +56,16 @@ class UsbTransport(private val conn: UsbDeviceConnection, private val iface: Usb
             val w = conn.bulkTransfer(epOut, data, pos, n, timeout)
             if (w < 0) throw IOException("USB write failed (cable unplugged?)")
             pos += w
+        }
+    }
+
+    /**
+     * Zero-length packet: tells the other side a transfer ended exactly on a
+     * USB packet boundary. adb needs this or the Pixel can wait forever.
+     */
+    fun zlpIfNeeded(len: Int) {
+        if (len > 0 && len % epOut.maxPacketSize == 0) {
+            conn.bulkTransfer(epOut, ByteArray(0), 0, 2000)
         }
     }
 

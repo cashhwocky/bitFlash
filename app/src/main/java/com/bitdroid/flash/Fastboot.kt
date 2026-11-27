@@ -35,7 +35,7 @@ class Fastboot(private val t: UsbTransport, private val log: (String) -> Unit) {
         t.write(cmd.toByteArray(Charsets.US_ASCII))
     }
 
-    private fun response(timeout: Int = 120_000): String {
+    private fun response(timeout: Int): String {
         val buf = ByteArray(256)
         while (true) {
             val n = t.read(buf, buf.size, timeout)
@@ -53,12 +53,21 @@ class Fastboot(private val t: UsbTransport, private val log: (String) -> Unit) {
         }
     }
 
-    fun command(cmd: String): String {
+    fun command(cmd: String, timeout: Int = 10_000): String {
         send(cmd)
-        return response()
+        return response(timeout)
     }
 
-    fun getvar(name: String): String = try { command("getvar:$name").trim() } catch (e: FastbootException) { "" }
+    fun getvar(name: String): String = try { command("getvar:$name", 5_000).trim() } catch (e: FastbootException) { "" }
+
+    /** Make sure the Pixel is answering before doing anything. */
+    fun ping() {
+        try { command("getvar:product", 5_000) }
+        catch (e: FastbootException) { /* answered, fine */ }
+        catch (e: IOException) {
+            throw IOException("The Pixel isn't answering. Hold Power + Vol Down until the bootloader restarts, then try again.")
+        }
+    }
 
     fun maxDownloadSize(): Long {
         val v = getvar("max-download-size")
@@ -70,7 +79,7 @@ class Fastboot(private val t: UsbTransport, private val log: (String) -> Unit) {
     fun download(size: Long, src: InputStream, progress: (Long) -> Unit) {
         if (size <= 0 || size > 0xffffffffL) throw IOException("Bad image size")
         send("download:%08x".format(size))
-        val r = response()
+        val r = response(10_000)
         if (!r.startsWith("DATA")) throw IOException("Pixel didn't accept the download")
         val buf = ByteArray(1 shl 20)
         var sent = 0L
@@ -78,14 +87,14 @@ class Fastboot(private val t: UsbTransport, private val log: (String) -> Unit) {
             val want = min(buf.size.toLong(), size - sent).toInt()
             val n = src.read(buf, 0, want)
             if (n < 0) throw EOFException("File ended early")
-            t.write(buf, 0, n, 60_000)
+            t.write(buf, 0, n, 10_000)
             sent += n
             progress(sent)
         }
-        response()
+        response(30_000)
     }
 
-    fun flash(target: String) { command("flash:$target") }
+    fun flash(target: String) { command("flash:$target", 90_000) }
 
     /** Reboot commands: the device may drop off USB before answering, that's fine. */
     fun reboot(kind: String) {

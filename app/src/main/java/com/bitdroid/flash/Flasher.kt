@@ -47,6 +47,7 @@ object Flasher {
     var progress by mutableStateOf<Float?>(null); private set
     val logLines = mutableStateListOf<String>()
     val parts = Safety.ALLOWED.map { PartRow(it) }
+    var error by mutableStateOf<String?>(null)
     var rom by mutableStateOf<PickedFile?>(null)
     var gapps by mutableStateOf<PickedFile?>(null)
 
@@ -102,12 +103,15 @@ object Flasher {
     // ---- helpers ----
 
     private fun op(label: String, block: () -> Unit) {
-        if (busy) return
+        if (busy) { log("Still busy: $busyLabel — wait for it to finish."); error = "bitFlash is still busy ($busyLabel). Wait a moment and try again."; return }
         busy = true; busyLabel = label; progress = null
         scope.launch(Dispatchers.IO) {
             try { block() }
-            catch (e: SecurityException) { log("⛔ ${e.message}") }
-            catch (e: Exception) { log("✖ ${e.message ?: e.javaClass.simpleName}") }
+            catch (e: SecurityException) { log("⛔ ${e.message}"); main.post { error = e.message } }
+            catch (e: Exception) {
+                val m = e.message ?: e.javaClass.simpleName
+                log("✖ $m"); main.post { error = m }
+            }
             finally { main.post { busy = false; progress = null; busyLabel = "" } }
         }
     }
@@ -154,6 +158,7 @@ object Flasher {
     fun readInfo() = op("Reading Pixel") {
         open(Mode.FASTBOOT).use { t ->
             val fb = Fastboot(t, ::log)
+            fb.ping()
             val m = linkedMapOf<String, String>()
             for (v in listOf("product", "current-slot", "unlocked", "version-bootloader", "version-baseband", "serialno")) {
                 m[v] = fb.getvar(v)
@@ -170,6 +175,7 @@ object Flasher {
         if (chosen.isEmpty()) throw IOException("Pick at least one image first.")
         open(Mode.FASTBOOT).use { t ->
             val fb = Fastboot(t, ::log)
+            fb.ping()
             requireFrankel(fb)
             if (fb.getvar("unlocked") != "yes") throw SecurityException("Bootloader is locked. Unlock it first; bitFlash won't flash a locked phone.")
             val slot = fb.getvar("current-slot")
@@ -190,10 +196,16 @@ object Flasher {
                 val f = row.file!!
                 val target = if (fb.getvar("has-slot:${row.name}") == "yes" && slot.isNotEmpty()) "${row.name}_$slot" else row.name
                 if (!Safety.isAllowedTarget(target)) throw SecurityException("Refusing $target")
-                log("→ ${f.name} → $target")
+                log("→ ${f.name} → $target (${f.size / 1024} KB)")
+                log("   sending…")
+                var lastLog = 0L
                 ctx.contentResolver.openInputStream(f.uri)!!.use { s ->
-                    fb.download(f.size, s) { sent -> setProgress((i + sent.toFloat() / f.size) / chosen.size) }
+                    fb.download(f.size, s) { sent ->
+                        setProgress((i + sent.toFloat() / f.size) / chosen.size)
+                        if (sent - lastLog >= 16L * 1024 * 1024) { lastLog = sent; log("   ${sent / (1024 * 1024)} MB sent") }
+                    }
                 }
+                log("   sent, writing $target…")
                 fb.flash(target)
                 log("   flashed $target ✓")
             }
@@ -209,6 +221,7 @@ object Flasher {
     fun lockBootloader() = op("Locking") {
         open(Mode.FASTBOOT).use { t ->
             val fb = Fastboot(t, ::log)
+            fb.ping()
             requireFrankel(fb)
             fb.allowLockOnce = true
             fb.command("flashing lock")

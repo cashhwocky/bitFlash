@@ -22,7 +22,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -152,6 +154,15 @@ fun App() {
             item { DangerZone(enabled = inFastboot && isFrankel && !f.busy) }
             item { Spacer(Modifier.height(24.dp)) }
         }
+    }
+
+    f.error?.let { msg ->
+        AlertDialog(
+            onDismissRequest = { f.error = null },
+            title = { Text("Stopped") },
+            text = { Text(msg) },
+            confirmButton = { Button(onClick = { f.error = null }) { Text("OK") } }
+        )
     }
 
     if (confirmFlash) {
@@ -299,7 +310,11 @@ private fun LogCard() {
     val lines = Flasher.logLines
     Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
         Column(Modifier.padding(20.dp)) {
-            Text("Log", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            val clip = LocalClipboardManager.current
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Log", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                TextButton(onClick = { clip.setText(AnnotatedString(lines.joinToString("\n"))) }) { Text("Copy log") }
+            }
             Spacer(Modifier.height(8.dp))
             lines.takeLast(60).forEach {
                 Text(it, fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 16.sp)
