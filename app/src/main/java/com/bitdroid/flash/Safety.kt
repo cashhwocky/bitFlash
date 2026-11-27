@@ -1,0 +1,165 @@
+package com.bitdroid.flash
+
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.channels.FileChannel
+import java.util.zip.Inflater
+
+/**
+ * Every brick guard lives here. None of these can be turned off from the UI.
+ */
+object Safety {
+
+    /** The only phone bitFlash will write to. */
+    const val DEVICE = "frankel"
+
+    /** Android 17. Anything older on an Android 17 phone = anti-rollback brick risk. */
+    const val MIN_SDK = 37
+
+    /** The only partitions bitFlash can flash. Never bootloader / radio / firmware. */
+    val ALLOWED = listOf("boot", "init_boot", "dtbo", "vendor_boot", "vendor_kernel_boot", "vbmeta")
+
+    fun isAllowedTarget(target: String): Boolean {
+        val base = target.removeSuffix("_a").removeSuffix("_b")
+        return base in ALLOWED
+    }
+
+    fun isLockCommand(lc: String): Boolean =
+        lc.startsWith("flashing lock") || lc.startsWith("oem lock")
+
+    /** Checks the image's header matches the partition it's going to. */
+    fun checkImage(partition: String, head: ByteArray): String? {
+        fun starts(magic: ByteArray) = head.size >= magic.size && magic.indices.all { head[it] == magic[it] }
+        val ok = when (partition) {
+            "boot", "init_boot" -> starts("ANDROID!".toByteArray())
+            "vendor_boot", "vendor_kernel_boot" -> starts("VNDRBOOT".toByteArray())
+            "vbmeta" -> starts("AVB0".toByteArray())
+            "dtbo" -> starts(byteArrayOf(0xd7.toByte(), 0xb7.toByte(), 0xab.toByte(), 0x1e))
+            else -> false
+        }
+        return if (ok) null else "This file isn't a $partition image. Pick the right one."
+    }
+
+    /**
+     * Reads META-INF/com/android/metadata out of a ROM zip without unpacking it,
+     * and refuses ROMs for another device or older than Android 17.
+     * Returns null if safe, or the reason it's blocked.
+     */
+    fun checkRomZip(ch: FileChannel, size: Long): String? {
+        val meta = try { readZipEntry(ch, size, "META-INF/com/android/metadata") }
+                   catch (e: Exception) { return "Couldn't read this zip (${e.message}). Is it a ROM zip?" }
+            ?: return "This zip has no ROM metadata, so bitFlash can't prove it's safe. Is it a ROM zip?"
+        val props = String(meta, Charsets.UTF_8).lines()
+            .mapNotNull { l -> l.indexOf('=').takeIf { it > 0 }?.let { l.substring(0, it).trim() to l.substring(it + 1).trim() } }
+            .toMap()
+        val device = props["pre-device"] ?: ""
+        if (device.split(',').none { it.trim() == DEVICE }) {
+            return "This ROM is for '${device.ifBlank { "unknown" }}', not your Pixel 10 ($DEVICE). Blocked."
+        }
+        val sdk = props["post-sdk-level"]?.toIntOrNull()
+            ?: return "This ROM doesn't say its Android version, so bitFlash won't risk it."
+        if (sdk < MIN_SDK) {
+            return "This ROM is Android SDK $sdk — older than Android 17 (SDK $MIN_SDK). That's the anti-rollback brick. Blocked."
+        }
+        return null
+    }
+
+    private fun readAt(ch: FileChannel, pos: Long, len: Int): ByteBuffer {
+        val b = ByteBuffer.allocate(len).order(ByteOrder.LITTLE_ENDIAN)
+        var p = pos
+        while (b.hasRemaining()) {
+            val r = ch.read(b, p)
+            if (r < 0) throw IOException("unexpected end of file")
+            p += r
+        }
+        b.flip()
+        return b
+    }
+
+    private fun readZipEntry(ch: FileChannel, size: Long, name: String): ByteArray? {
+        // End of central directory: in the last 64 KB + 22 bytes.
+        val tailLen = minOf(size, 65_557L).toInt()
+        val tailPos = size - tailLen
+        val tail = readAt(ch, tailPos, tailLen)
+        var eocd = -1
+        for (i in tailLen - 22 downTo 0) {
+            if (tail.getInt(i) == 0x06054b50) { eocd = i; break }
+        }
+        if (eocd < 0) throw IOException("not a zip")
+        var cdSize = tail.getInt(eocd + 12).toLong() and 0xffffffffL
+        var cdOff = tail.getInt(eocd + 16).toLong() and 0xffffffffL
+        var entries = tail.getShort(eocd + 10).toInt() and 0xffff
+        // Zip64 (ROM zips are often > 4 GB-safe zip64)
+        if (cdOff == 0xffffffffL || cdSize == 0xffffffffL || entries == 0xffff) {
+            val locPos = eocd - 20
+            if (locPos >= 0 && tail.getInt(locPos) == 0x07064b50) {
+                val z64EocdOff = tail.getLong(locPos + 8)
+                val z = readAt(ch, z64EocdOff, 56)
+                if (z.getInt(0) != 0x06064b50) throw IOException("bad zip64 header")
+                entries = z.getLong(32).toInt()
+                cdSize = z.getLong(40)
+                cdOff = z.getLong(48)
+            }
+        }
+        if (cdSize > 64L * 1024 * 1024) throw IOException("zip directory too large")
+        val cd = readAt(ch, cdOff, cdSize.toInt())
+        var p = 0
+        repeat(entries) {
+            if (cd.getInt(p) != 0x02014b50) throw IOException("bad zip directory")
+            val method = cd.getShort(p + 10).toInt() and 0xffff
+            var compSize = cd.getInt(p + 20).toLong() and 0xffffffffL
+            var uncompSize = cd.getInt(p + 24).toLong() and 0xffffffffL
+            val nameLen = cd.getShort(p + 28).toInt() and 0xffff
+            val extraLen = cd.getShort(p + 30).toInt() and 0xffff
+            val commentLen = cd.getShort(p + 32).toInt() and 0xffff
+            var localOff = cd.getInt(p + 42).toLong() and 0xffffffffL
+            val nameBytes = ByteArray(nameLen)
+            cd.position(p + 46); cd.get(nameBytes)
+            val entryName = String(nameBytes, Charsets.UTF_8)
+            if (entryName == name) {
+                // zip64 extra field
+                var e = p + 46 + nameLen
+                val eEnd = e + extraLen
+                while (e + 4 <= eEnd) {
+                    val id = cd.getShort(e).toInt() and 0xffff
+                    val sz = cd.getShort(e + 2).toInt() and 0xffff
+                    if (id == 0x0001) {
+                        var q = e + 4
+                        if (uncompSize == 0xffffffffL) { uncompSize = cd.getLong(q); q += 8 }
+                        if (compSize == 0xffffffffL) { compSize = cd.getLong(q); q += 8 }
+                        if (localOff == 0xffffffffL) { localOff = cd.getLong(q) }
+                    }
+                    e += 4 + sz
+                }
+                if (uncompSize > 1_000_000 || compSize > 1_000_000) throw IOException("metadata too large")
+                val lh = readAt(ch, localOff, 30)
+                if (lh.getInt(0) != 0x04034b50) throw IOException("bad local header")
+                val lNameLen = lh.getShort(26).toInt() and 0xffff
+                val lExtraLen = lh.getShort(28).toInt() and 0xffff
+                val dataPos = localOff + 30 + lNameLen + lExtraLen
+                val raw = ByteArray(compSize.toInt())
+                readAt(ch, dataPos, compSize.toInt()).get(raw)
+                return when (method) {
+                    0 -> raw
+                    8 -> {
+                        val inf = Inflater(true)
+                        inf.setInput(raw)
+                        val out = ByteArray(uncompSize.toInt())
+                        var got = 0
+                        while (got < out.size && !inf.finished()) {
+                            val n = inf.inflate(out, got, out.size - got)
+                            if (n == 0 && (inf.needsInput() || inf.needsDictionary())) break
+                            got += n
+                        }
+                        inf.end()
+                        out.copyOf(got)
+                    }
+                    else -> throw IOException("unsupported compression")
+                }
+            }
+            p += 46 + nameLen + extraLen + commentLen
+        }
+        return null
+    }
+}
