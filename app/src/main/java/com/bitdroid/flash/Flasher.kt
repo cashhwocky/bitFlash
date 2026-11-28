@@ -118,7 +118,10 @@ object Flasher {
                 val m = e.message ?: e.javaClass.simpleName
                 log("✖ $m"); main.post { error = m }
             }
-            finally { main.post { busy = false; progress = null; busyLabel = ""; progressDetail = "" } }
+            finally {
+                try { java.io.File(ctx.filesDir, "sideload").deleteRecursively() } catch (_: Exception) {}
+                main.post { busy = false; progress = null; busyLabel = ""; progressDetail = "" }
+            }
         }
     }
 
@@ -376,10 +379,12 @@ object Flasher {
     fun sideload(file: PickedFile?, kind: String) = op(when (kind) { "rom" -> "Installing ROM"; "stock" -> "Installing stock Android"; else -> "Installing GApps" }) {
         val label = when (kind) { "rom" -> "ROM"; "stock" -> "Stock"; else -> "GApps" }
         if (file == null) throw IOException("Pick the $label zip first.")
-        ctx.contentResolver.openFileDescriptor(file.uri, "r")!!.use { pfd ->
-            // pfd owns the fd; the stream doesn't, so only pfd closes it.
-            FileInputStream(pfd.fileDescriptor).channel.let { ch ->
-                val size = trueSize(ch, pfd.statSize, file.size)
+        // Copy into bitFlash's own storage first (read straight through). Jumping around inside
+        // a file through Android's picker handle returned wrong data on some phones.
+        val local = copyLocal(file, label)
+        java.io.RandomAccessFile(local, "r").use { raf ->
+            raf.channel.let { ch ->
+                val size = ch.size()
                 if (kind == "gapps") {
                     log("Testing ${file.name} before sending…")
                     main.post { busyLabel = "Testing GApps zip" }
@@ -434,6 +439,36 @@ object Flasher {
         val size = when { real > 0 -> real; stat > 0 -> stat; else -> reported }
         if (reported > 0 && reported != size) log("   (Android said ${reported} bytes, real size is ${size}. Using the real size.)")
         return size
+    }
+
+    /** Streams the picked file into private storage and logs its SHA-256 (compare with `sha256sum` in Termux). */
+    private fun copyLocal(file: PickedFile, label: String): java.io.File {
+        val dir = java.io.File(ctx.filesDir, "sideload").apply { deleteRecursively(); mkdirs() }
+        val out = java.io.File(dir, "package.zip")
+        if (file.size > 0 && dir.usableSpace < file.size + 300L * 1024 * 1024)
+            throw IOException("Not enough free space on this phone to prepare the $label zip (needs ${mb(file.size)} free).")
+        main.post { busyLabel = "Preparing $label zip"; progress = 0f }
+        log("Preparing ${file.name}…")
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        var copied = 0L
+        val buf = ByteArray(1 shl 20)
+        ctx.contentResolver.openInputStream(file.uri)!!.use { inp ->
+            java.io.FileOutputStream(out).use { o ->
+                while (true) {
+                    val n = inp.read(buf)
+                    if (n < 0) break
+                    o.write(buf, 0, n)
+                    md.update(buf, 0, n)
+                    copied += n
+                    if (file.size > 0) setProgress((copied.toFloat() / file.size).coerceAtMost(1f))
+                }
+            }
+        }
+        val hex = md.digest().joinToString("") { "%02x".format(it) }
+        log("   ${mb(copied)} ready. SHA-256: $hex")
+        log("   (Termux check: sha256sum on the same file should print the same.)")
+        main.post { progress = null }
+        return out
     }
 
     private fun mb(b: Long) = if (b >= 1L shl 30) "%.2f GB".format(b / (1L shl 30).toDouble()) else "${b / (1L shl 20)} MB"
