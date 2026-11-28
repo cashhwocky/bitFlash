@@ -74,29 +74,71 @@ object Safety {
     }
 
     /**
-     * Unzips every file in memory (nothing written) so a damaged or cut-off download
-     * is caught before recovery tries it. Returns null if OK, or what's wrong.
+     * Checks every file in the zip the same way recovery and PC unzip tools read it
+     * (from the index at the end of the zip), verifying each file's CRC. Nothing is written.
+     * Returns null if OK, or what's wrong.
      */
     fun testZip(ch: FileChannel, size: Long, progress: (Float) -> Unit): String? {
-        ch.position(0)
-        val names = HashSet<String>()
-        try {
-            java.util.zip.ZipInputStream(java.nio.channels.Channels.newInputStream(ch).buffered(1 shl 16)).use { z ->
-                val buf = ByteArray(1 shl 16)
-                while (true) {
-                    val e = z.nextEntry ?: break
-                    names.add(e.name)
-                    while (z.read(buf) >= 0) { /* CRC is checked at the end of each file */ }
-                    progress((ch.position().toFloat() / size).coerceIn(0f, 1f))
-                }
-            }
-        } catch (e: Exception) {
-            return "This zip is damaged or didn't finish downloading (${e.message}). Re-download it, then send again."
+        val entries = try { listZipEntries(ch, size) } catch (e: Exception) {
+            return "This zip's index is broken (${e.message}). It's damaged or didn't finish downloading."
         }
-        if (names.isEmpty()) return "This zip is empty or not a zip. Re-download it."
-        if ("META-INF/com/google/android/update-binary" !in names)
+        if (entries.isEmpty()) return "This zip is empty or not a zip."
+        if (entries.none { it.name == "META-INF/com/google/android/update-binary" })
             return "This zip has no installer inside (update-binary), so recovery can't install it. Wrong file?"
+        val buf = ByteArray(1 shl 16)
+        val out = ByteArray(1 shl 16)
+        for (e in entries) {
+            if (e.name.endsWith("/")) continue
+            val dataPos = try { dataPosOf(ch, e.localOff) } catch (x: Exception) { return "Damaged zip at ${e.name} (${x.message})." }
+            if (dataPos + e.compSize > size) return "This zip is cut off (${e.name} goes past the end). Re-download it."
+            val crc = java.util.zip.CRC32()
+            var p = dataPos
+            var left = e.compSize
+            when (e.method) {
+                0 -> while (left > 0) {
+                    val n = readInto(ch, p, buf, minOf(left, buf.size.toLong()).toInt())
+                    crc.update(buf, 0, n); p += n; left -= n
+                }
+                8 -> {
+                    val inf = Inflater(true)
+                    try {
+                        var produced = 0L
+                        var dummyUsed = false
+                        while (!inf.finished()) {
+                            if (inf.needsInput()) {
+                                if (left > 0) {
+                                    val n = readInto(ch, p, buf, minOf(left, buf.size.toLong()).toInt())
+                                    inf.setInput(buf, 0, n); p += n; left -= n
+                                } else if (!dummyUsed) {
+                                    inf.setInput(byteArrayOf(0), 0, 1); dummyUsed = true // raw deflate may want one extra byte
+                                } else return "${e.name} is cut off. Re-download the zip."
+                            }
+                            val k = try { inf.inflate(out) } catch (x: Exception) {
+                                return "Damaged data in ${e.name} (${x.message}). Re-download the zip."
+                            }
+                            if (k > 0) { crc.update(out, 0, k); produced += k }
+                            else if (inf.needsDictionary()) return "Damaged data in ${e.name}. Re-download the zip."
+                        }
+                        if (produced != e.uncompSize) return "${e.name} unpacked to the wrong size. The zip is damaged."
+                    } finally { inf.end() }
+                }
+                else -> continue // other methods: recovery would complain itself
+            }
+            if (crc.value != e.crc) return "${e.name} is damaged (checksum mismatch). Re-download the zip."
+            progress((p.toFloat() / size).coerceIn(0f, 1f))
+        }
         return null
+    }
+
+    private fun readInto(ch: FileChannel, pos: Long, buf: ByteArray, len: Int): Int {
+        val bb = ByteBuffer.wrap(buf, 0, len)
+        var p = pos
+        while (bb.hasRemaining()) {
+            val r = ch.read(bb, p)
+            if (r < 0) throw IOException("zip ended early")
+            p += r
+        }
+        return len
     }
 
     /** What bitFlash learned about a stock OTA zip. */
@@ -173,11 +215,25 @@ object Safety {
             .toMap()
     }
 
+    class ZipEnt(val name: String, val method: Int, val crc: Long, val compSize: Long, val uncompSize: Long, val localOff: Long)
+
     fun locateZipEntry(ch: FileChannel, size: Long, name: String): ZipLoc? {
-        // End of central directory: in the last 64 KB + 22 bytes.
+        val e = listZipEntries(ch, size).firstOrNull { it.name == name } ?: return null
+        return ZipLoc(e.method, e.compSize, e.uncompSize, dataPosOf(ch, e.localOff))
+    }
+
+    fun dataPosOf(ch: FileChannel, localOff: Long): Long {
+        val lh = readAt(ch, localOff, 30)
+        if (lh.getInt(0) != 0x04034b50) throw IOException("bad local header")
+        val lNameLen = lh.getShort(26).toInt() and 0xffff
+        val lExtraLen = lh.getShort(28).toInt() and 0xffff
+        return localOff + 30 + lNameLen + lExtraLen
+    }
+
+    /** Reads the zip's central directory (the index at the end), zip64 included. */
+    fun listZipEntries(ch: FileChannel, size: Long): List<ZipEnt> {
         val tailLen = minOf(size, 65_557L).toInt()
-        val tailPos = size - tailLen
-        val tail = readAt(ch, tailPos, tailLen)
+        val tail = readAt(ch, size - tailLen, tailLen)
         var eocd = -1
         for (i in tailLen - 22 downTo 0) {
             if (tail.getInt(i) == 0x06054b50) { eocd = i; break }
@@ -185,25 +241,23 @@ object Safety {
         if (eocd < 0) throw IOException("not a zip")
         var cdSize = tail.getInt(eocd + 12).toLong() and 0xffffffffL
         var cdOff = tail.getInt(eocd + 16).toLong() and 0xffffffffL
-        var entries = tail.getShort(eocd + 10).toInt() and 0xffff
-        // Zip64 (ROM zips are often > 4 GB-safe zip64)
-        if (cdOff == 0xffffffffL || cdSize == 0xffffffffL || entries == 0xffff) {
+        var entries = (tail.getShort(eocd + 10).toInt() and 0xffff).toLong()
+        if (cdOff == 0xffffffffL || cdSize == 0xffffffffL || entries == 0xffffL) {
             val locPos = eocd - 20
             if (locPos >= 0 && tail.getInt(locPos) == 0x07064b50) {
-                val z64EocdOff = tail.getLong(locPos + 8)
-                val z = readAt(ch, z64EocdOff, 56)
+                val z = readAt(ch, tail.getLong(locPos + 8), 56)
                 if (z.getInt(0) != 0x06064b50) throw IOException("bad zip64 header")
-                entries = z.getLong(32).toInt()
-                cdSize = z.getLong(40)
-                cdOff = z.getLong(48)
+                entries = z.getLong(32); cdSize = z.getLong(40); cdOff = z.getLong(48)
             }
         }
         if (cdSize > 64L * 1024 * 1024) throw IOException("zip directory too large")
         val cd = readAt(ch, cdOff, cdSize.toInt())
+        val list = ArrayList<ZipEnt>()
         var p = 0
-        repeat(entries) {
+        for (k in 0 until entries) {
             if (cd.getInt(p) != 0x02014b50) throw IOException("bad zip directory")
             val method = cd.getShort(p + 10).toInt() and 0xffff
+            val crc = cd.getInt(p + 16).toLong() and 0xffffffffL
             var compSize = cd.getInt(p + 20).toLong() and 0xffffffffL
             var uncompSize = cd.getInt(p + 24).toLong() and 0xffffffffL
             val nameLen = cd.getShort(p + 28).toInt() and 0xffff
@@ -212,30 +266,22 @@ object Safety {
             var localOff = cd.getInt(p + 42).toLong() and 0xffffffffL
             val nameBytes = ByteArray(nameLen)
             cd.position(p + 46); cd.get(nameBytes)
-            val entryName = String(nameBytes, Charsets.UTF_8)
-            if (entryName == name) {
-                // zip64 extra field
-                var e = p + 46 + nameLen
-                val eEnd = e + extraLen
-                while (e + 4 <= eEnd) {
-                    val id = cd.getShort(e).toInt() and 0xffff
-                    val sz = cd.getShort(e + 2).toInt() and 0xffff
-                    if (id == 0x0001) {
-                        var q = e + 4
-                        if (uncompSize == 0xffffffffL) { uncompSize = cd.getLong(q); q += 8 }
-                        if (compSize == 0xffffffffL) { compSize = cd.getLong(q); q += 8 }
-                        if (localOff == 0xffffffffL) { localOff = cd.getLong(q) }
-                    }
-                    e += 4 + sz
+            var e = p + 46 + nameLen
+            val eEnd = e + extraLen
+            while (e + 4 <= eEnd) {
+                val id = cd.getShort(e).toInt() and 0xffff
+                val sz = cd.getShort(e + 2).toInt() and 0xffff
+                if (id == 0x0001) {
+                    var q = e + 4
+                    if (uncompSize == 0xffffffffL) { uncompSize = cd.getLong(q); q += 8 }
+                    if (compSize == 0xffffffffL) { compSize = cd.getLong(q); q += 8 }
+                    if (localOff == 0xffffffffL) { localOff = cd.getLong(q) }
                 }
-                val lh = readAt(ch, localOff, 30)
-                if (lh.getInt(0) != 0x04034b50) throw IOException("bad local header")
-                val lNameLen = lh.getShort(26).toInt() and 0xffff
-                val lExtraLen = lh.getShort(28).toInt() and 0xffff
-                return ZipLoc(method, compSize, uncompSize, localOff + 30 + lNameLen + lExtraLen)
+                e += 4 + sz
             }
+            list.add(ZipEnt(String(nameBytes, Charsets.UTF_8), method, crc, compSize, uncompSize, localOff))
             p += 46 + nameLen + extraLen + commentLen
         }
-        return null
+        return list
     }
 }
