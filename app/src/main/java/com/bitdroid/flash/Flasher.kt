@@ -380,6 +380,13 @@ object Flasher {
             // pfd owns the fd; the stream doesn't, so only pfd closes it.
             FileInputStream(pfd.fileDescriptor).channel.let { ch ->
                 val size = if (pfd.statSize > 0) pfd.statSize else file.size
+                if (kind == "gapps") {
+                    log("Testing ${file.name} before sending…")
+                    main.post { busyLabel = "Testing GApps zip" }
+                    Safety.testZip(ch, size) { setProgress(it) }?.let { throw IOException(it) }
+                    log("GApps zip tested: every file inside is intact ✓")
+                    main.post { busyLabel = "Installing GApps"; progress = null }
+                }
                 open(Mode.ADB).use { t ->
                     val adb = Adb(t, key, ::log)
                     adb.connect { log("Tap Allow on the Pixel's USB debugging prompt.") }

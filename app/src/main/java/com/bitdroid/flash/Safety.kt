@@ -73,6 +73,32 @@ object Safety {
         return null
     }
 
+    /**
+     * Unzips every file in memory (nothing written) so a damaged or cut-off download
+     * is caught before recovery tries it. Returns null if OK, or what's wrong.
+     */
+    fun testZip(ch: FileChannel, size: Long, progress: (Float) -> Unit): String? {
+        ch.position(0)
+        val names = HashSet<String>()
+        try {
+            java.util.zip.ZipInputStream(java.nio.channels.Channels.newInputStream(ch).buffered(1 shl 16)).use { z ->
+                val buf = ByteArray(1 shl 16)
+                while (true) {
+                    val e = z.nextEntry ?: break
+                    names.add(e.name)
+                    while (z.read(buf) >= 0) { /* CRC is checked at the end of each file */ }
+                    progress((ch.position().toFloat() / size).coerceIn(0f, 1f))
+                }
+            }
+        } catch (e: Exception) {
+            return "This zip is damaged or didn't finish downloading (${e.message}). Re-download it, then send again."
+        }
+        if (names.isEmpty()) return "This zip is empty or not a zip. Re-download it."
+        if ("META-INF/com/google/android/update-binary" !in names)
+            return "This zip has no installer inside (update-binary), so recovery can't install it. Wrong file?"
+        return null
+    }
+
     /** What bitFlash learned about a stock OTA zip. */
     class StockInfo(val build: String, val patch: String, val sdk: Int, val timestamp: Long)
 
