@@ -81,6 +81,7 @@ fun App() {
     fun pick(tgt: String) { pickTarget = tgt; picker.launch(arrayOf("*/*")) }
 
     var confirmFlash by remember { mutableStateOf(false) }
+    var confirmUnlock by remember { mutableStateOf(false) }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
@@ -93,6 +94,27 @@ fun App() {
         ) {
             item { Header() }
             item { ConnectionCard() }
+
+            item {
+                val unlocked = f.info["unlocked"]
+                Card(shape = CardShape, colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)) {
+                    Column(Modifier.padding(20.dp)) {
+                        Text("Unlock bootloader", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            when (unlocked) {
+                                "yes" -> "Unlocked ✓ You're good, skip to step 1."
+                                "no" -> "Locked. Needed once before flashing anything. Wipes the Pixel."
+                                else -> "Plug the Pixel in fastboot to check."
+                            },
+                            style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 4.dp, bottom = 10.dp)
+                        )
+                        if (unlocked != "yes") {
+                            Hint("First, on the Pixel in Android: Settings → System → Developer options → turn on OEM unlocking.")
+                            PillButton("Unlock bootloader", enabled = inFastboot && isFrankel && unlocked == "no" && !f.busy) { confirmUnlock = true }
+                        }
+                    }
+                }
+            }
 
             item {
                 StepCard(1, "Flash partitions", "${dev?.name ?: "Fastboot"} · current slot only", enabled = inFastboot && isFrankel) {
@@ -170,6 +192,22 @@ fun App() {
             title = { Text("Stopped") },
             text = { Text(msg) },
             confirmButton = { Button(onClick = { f.error = null }) { Text("OK") } }
+        )
+    }
+
+    if (confirmUnlock) {
+        AlertDialog(
+            onDismissRequest = { confirmUnlock = false },
+            title = { Text("Unlock the bootloader?") },
+            text = {
+                Text("This ERASES EVERYTHING on the Pixel (apps, photos, files). It can't be undone.\n\n" +
+                    "Next, the Pixel shows a warning: use Volume keys to pick \"Unlock the bootloader\", then press Power.")
+            },
+            confirmButton = {
+                Button(onClick = { confirmUnlock = false; f.unlockBootloader() },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) { Text("Erase & unlock") }
+            },
+            dismissButton = { TextButton(onClick = { confirmUnlock = false }) { Text("Cancel") } }
         )
     }
 

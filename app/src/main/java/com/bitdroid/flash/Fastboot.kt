@@ -17,6 +17,10 @@ class FastbootException(msg: String) : IOException(msg)
 class Fastboot(private val t: UsbTransport, private val log: (String) -> Unit) {
 
     @Volatile var allowLockOnce = false
+    @Volatile var allowUnlockOnce = false
+
+    /** INFO/TEXT lines from the last command (e.g. get_unlock_ability). */
+    val info = ArrayList<String>()
 
     private fun send(cmd: String) {
         val lc = cmd.trim().lowercase()
@@ -24,7 +28,14 @@ class Fastboot(private val t: UsbTransport, private val log: (String) -> Unit) {
             if (!allowLockOnce) throw SecurityException("Blocked: bitFlash never locks the bootloader unless you type the confirmation.")
             allowLockOnce = false
         }
+        if (lc == "flashing unlock") {
+            if (!allowUnlockOnce) throw SecurityException("Blocked: unlocking needs your confirmation first.")
+            allowUnlockOnce = false
+        }
+        if (!lc.startsWith("download:")) info.clear()
         val allowed = when {
+            lc == "flashing unlock" -> true // gated above
+            lc == "flashing get_unlock_ability" -> true // read-only
             lc.startsWith("getvar:") || lc.startsWith("download:") -> true
             lc == "reboot" || lc == "reboot-recovery" || lc == "reboot-bootloader" -> true
             lc.startsWith("flash:") -> Safety.isAllowedTarget(lc.substringAfter(':'))
@@ -43,7 +54,7 @@ class Fastboot(private val t: UsbTransport, private val log: (String) -> Unit) {
             when {
                 s.startsWith("INFO") || s.startsWith("TEXT") -> {
                     val m = s.substring(4).trim()
-                    if (m.isNotEmpty()) log("   $m")
+                    if (m.isNotEmpty()) { log("   $m"); info.add(m) }
                 }
                 s.startsWith("OKAY") -> return s.substring(4)
                 s.startsWith("DATA") -> return s

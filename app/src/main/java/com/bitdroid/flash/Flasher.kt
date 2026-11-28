@@ -328,6 +328,37 @@ object Flasher {
         log("Rebooting to ${if (kind == "system") "Android" else kind}…")
     }
 
+    /** Unlocks the bootloader (the Pixel asks you to confirm on its own screen). Wipes the phone. */
+    fun unlockBootloader() = op("Unlocking") {
+        open(Mode.FASTBOOT).use { t ->
+            val fb = Fastboot(t, ::log)
+            fb.ping()
+            val dev = requireSupported(fb)
+            if (fb.getvar("unlocked") == "yes") {
+                log("${dev.name} is already unlocked ✓")
+                main.post { error = "Your ${dev.name} is already unlocked. Go to step 1." }
+                return@use
+            }
+            try { fb.command("flashing get_unlock_ability", 5_000) } catch (_: FastbootException) {}
+            val ability = fb.info.joinToString(" ")
+            if (Regex("get_unlock_ability:\\s*0").containsMatchIn(ability)) throw SecurityException(
+                "OEM unlocking is off. On the Pixel: boot Android → Settings → System → Developer options → turn on \"OEM unlocking\" " +
+                    "(needs Wi-Fi, and a carrier-locked Pixel can't do it). Then reboot to fastboot and try again."
+            )
+            fb.allowUnlockOnce = true
+            log("Unlock sent. On the Pixel: use Volume keys to pick \"Unlock the bootloader\", press Power.")
+            main.post { busyLabel = "Confirm on the Pixel's screen" }
+            try {
+                fb.command("flashing unlock", 120_000)
+                log("Unlocked ✓ The Pixel wipes itself and reboots. Put it back in fastboot for step 1.")
+            } catch (e: FastbootException) {
+                throw IOException("Pixel refused: ${e.message}. If you picked \"Do not unlock\", just try again.")
+            } catch (e: IOException) {
+                log("Pixel stopped answering, which is normal if it rebooted after unlocking. Check its screen.")
+            }
+        }
+    }
+
     fun lockBootloader() = op("Locking") {
         open(Mode.FASTBOOT).use { t ->
             val fb = Fastboot(t, ::log)
