@@ -236,7 +236,7 @@ object Flasher {
         try {
             ctx.contentResolver.openFileDescriptor(file.uri, "r")!!.use { pfd ->
                 val ch = FileInputStream(pfd.fileDescriptor).channel
-                val size = if (pfd.statSize > 0) pfd.statSize else file.size
+                val size = trueSize(ch, pfd.statSize, file.size)
                 val dev = otaDevice(ch, size)
                 val info = Safety.checkStockOta(ch, size, dev)
                 val msg = "✓ ${dev.name} · ${info.build} · security patch ${info.patch}"
@@ -269,7 +269,7 @@ object Flasher {
             var otaDev: Safety.DeviceProfile? = null
             ctx.contentResolver.openFileDescriptor(file.uri, "r")!!.use { pfd ->
                 val ch = FileInputStream(pfd.fileDescriptor).channel
-                val size = if (pfd.statSize > 0) pfd.statSize else file.size
+                val size = trueSize(ch, pfd.statSize, file.size)
                 val dev = otaDevice(ch, size)
                 otaDev = dev
                 val info = Safety.checkStockOta(ch, size, dev)
@@ -379,7 +379,7 @@ object Flasher {
         ctx.contentResolver.openFileDescriptor(file.uri, "r")!!.use { pfd ->
             // pfd owns the fd; the stream doesn't, so only pfd closes it.
             FileInputStream(pfd.fileDescriptor).channel.let { ch ->
-                val size = if (pfd.statSize > 0) pfd.statSize else file.size
+                val size = trueSize(ch, pfd.statSize, file.size)
                 if (kind == "gapps") {
                     log("Testing ${file.name} before sending…")
                     main.post { busyLabel = "Testing GApps zip" }
@@ -409,7 +409,7 @@ object Flasher {
                             log("Stock OTA checked: official Google build for ${dev.codename}, ${info.build} ✓")
                         }
                     }
-                    log("Sending ${file.name}…")
+                    log("Sending ${file.name} (${size} bytes)…")
                     val ok = adb.sideload(ch, size) { p ->
                         main.post {
                             busyLabel = "$label · ${p.phase}"
@@ -422,6 +422,18 @@ object Flasher {
                 }
             }
         }
+    }
+
+    /**
+     * The file's real size, measured from the file itself. Android's reported size can be
+     * wrong for some downloads, and recovery reads the END of a zip first, so a wrong size
+     * makes the transfer die instantly.
+     */
+    private fun trueSize(ch: java.nio.channels.FileChannel, stat: Long, reported: Long): Long {
+        val real = try { ch.size() } catch (_: Exception) { -1L }
+        val size = when { real > 0 -> real; stat > 0 -> stat; else -> reported }
+        if (reported > 0 && reported != size) log("   (Android said ${reported} bytes, real size is ${size}. Using the real size.)")
+        return size
     }
 
     private fun mb(b: Long) = if (b >= 1L shl 30) "%.2f GB".format(b / (1L shl 30).toDouble()) else "${b / (1L shl 20)} MB"

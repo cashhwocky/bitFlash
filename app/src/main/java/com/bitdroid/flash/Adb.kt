@@ -182,13 +182,13 @@ class Adb(private val t: UsbTransport, private val key: AdbKey, private val log:
             if (req == "FAILFAIL") { closeQuietly(local, remote); return false }
             val block = req.trim().toLong()
             val off = block * BLOCK
-            if (off >= size) throw IOException("Pixel asked for a block past the end of the file")
+            if (off >= size) throw IOException("Pixel asked for block $block, past the end of the file (size $size)")
             val len = min(BLOCK.toLong(), size - off).toInt()
             buf.clear(); buf.limit(len)
             var p = off
             while (buf.hasRemaining()) {
                 val r = ch.read(buf, p)
-                if (r < 0) throw IOException("File ended early")
+                if (r < 0) throw IOException("File ended early at byte $p of $size (block $block). The file changed or its size is wrong.")
                 p += r
             }
             val arr = buf.array().copyOf(len)
