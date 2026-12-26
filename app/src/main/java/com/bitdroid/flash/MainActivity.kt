@@ -233,7 +233,7 @@ fun App() {
 private fun Header() {
     Column(Modifier.padding(top = 24.dp, bottom = 8.dp, start = 8.dp)) {
         Text("bitFlash", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Bold)
-        Text("Flash a Pixel 10, 10 Pro, 10 Pro XL or 6a from this phone. No PC.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("Flash a Pixel 10, 10 Pro, 10 Pro XL, 7 Pro or 6a from this phone. No PC.", color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

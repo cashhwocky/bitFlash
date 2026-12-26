@@ -23,6 +23,8 @@ object Safety {
         DeviceProfile("frankel", "Pixel 10", PIXEL10_PARTS, 37),
         DeviceProfile("blazer", "Pixel 10 Pro", PIXEL10_PARTS, 37),
         DeviceProfile("mustang", "Pixel 10 Pro XL", PIXEL10_PARTS, 37),
+        // Same six slotted boot partitions as the Pixel 10 (LineageOS gs201 AB_OTA_PARTITIONS)
+        DeviceProfile("cheetah", "Pixel 7 Pro", PIXEL10_PARTS, 37),
         DeviceProfile("bluejay", "Pixel 6a", listOf("boot", "dtbo", "vendor_boot", "vbmeta"), 37),
     ).associateBy { it.codename }
 

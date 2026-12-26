@@ -63,7 +63,7 @@ object Flasher {
         ctx = context.applicationContext
         um = ctx.getSystemService(Context.USB_SERVICE) as UsbManager
         key = AdbKey(ctx.filesDir)
-        log("bitFlash ready. Plug the Pixel 10 into this phone.")
+        log("bitFlash ready. Plug the Pixel into this phone.")
         scope.launch {
             while (true) { poll(); delay(1000) }
         }
