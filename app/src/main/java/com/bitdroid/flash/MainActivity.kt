@@ -150,7 +150,7 @@ fun App() {
             item {
                 StepCard(4, "Install ROM", "ADB sideload", enabled = inAdb) {
                     FileRow("ROM zip", f.rom, onPick = { pick("rom") }, onClear = { f.rom = null }, enabled = !f.busy)
-                    Hint("On the Pixel: Apply update → Apply from ADB. bitFlash checks the zip is for this exact Pixel and Android 17+ before installing.")
+                    Hint("On the Pixel: Apply update → Apply from ADB. bitFlash checks the zip is for this exact Pixel and ${dev?.minAndroid ?: "Android 17"}+ before installing.")
                     Spacer(Modifier.height(10.dp))
                     PillButton("Send ROM", enabled = inAdb && f.rom != null && !f.busy) { f.sideload(f.rom, "rom") }
                 }
@@ -390,7 +390,11 @@ private fun BackToStock(inFastboot: Boolean, inAdb: Boolean, supported: Boolean,
             }
             if (open) {
                 Spacer(Modifier.height(10.dp))
-                Hint("1. Download the newest FULL OTA for your Pixel from Google. Always pick the top (newest) one: older builds are the anti-rollback brick.")
+                val olderOk = (f.device?.minSdk ?: 37) < 37
+                Hint(
+                    if (olderOk) "1. Download a FULL OTA for your ${f.device?.name} from Google. ${f.device?.minAndroid} and newer are allowed. Going to an older version always needs the data wipe in step 4."
+                    else "1. Download the newest FULL OTA for your Pixel from Google. Always pick the top (newest) one: older builds are the anti-rollback brick."
+                )
                 OutlinedButton(
                     onClick = {
                         try {
@@ -417,7 +421,7 @@ private fun BackToStock(inFastboot: Boolean, inAdb: Boolean, supported: Boolean,
                 Hint("Stock recovery shows \"No command\". Hold Power and tap Volume Up once to open the menu, then pick \"Apply update from ADB\".")
 
                 Spacer(Modifier.height(8.dp))
-                Hint("3. Install stock. Google's installer writes everything (bootloader and radio too) and refuses downgrades by itself.")
+                Hint("3. Install stock. Google's installer writes everything (bootloader and radio too) and refuses anything older than the recovery that's running, so do step 2 with this same OTA first.")
                 PillButton("Install stock Android", enabled = inAdb && stockOk && !f.busy) { f.sideload(f.stock, "stock") }
 
                 Spacer(Modifier.height(8.dp))

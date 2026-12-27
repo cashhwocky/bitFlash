@@ -13,9 +13,14 @@ object Safety {
 
     /**
      * One profile per supported phone. A phone not in this map can't be written to at all.
-     * minSdk 37 = Android 17: older ROMs are blocked (anti-rollback brick risk).
+     * minSdk = oldest Android allowed (37 = Android 17). Older ROMs are blocked (anti-rollback brick risk).
      */
-    class DeviceProfile(val codename: String, val name: String, val partitions: List<String>, val minSdk: Int)
+    class DeviceProfile(val codename: String, val name: String, val partitions: List<String>, val minSdk: Int) {
+        val minAndroid: String get() = androidName(minSdk)
+    }
+
+    /** 33 -> "Android 13" ... 37 -> "Android 17" */
+    fun androidName(sdk: Int): String = if (sdk >= 33) "Android ${sdk - 20}" else "Android SDK $sdk"
 
     private val PIXEL10_PARTS = listOf("boot", "init_boot", "dtbo", "vendor_boot", "vendor_kernel_boot", "vbmeta")
 
@@ -24,7 +29,8 @@ object Safety {
         DeviceProfile("blazer", "Pixel 10 Pro", PIXEL10_PARTS, 37),
         DeviceProfile("mustang", "Pixel 10 Pro XL", PIXEL10_PARTS, 37),
         // Same six slotted boot partitions as the Pixel 10 (LineageOS gs201 AB_OTA_PARTITIONS)
-        DeviceProfile("cheetah", "Pixel 7 Pro", PIXEL10_PARTS, 37),
+        // Android 13+ allowed: no known anti-rollback bump on the 7 series as of Dec 2026. Raise this if Google ships one
+        DeviceProfile("cheetah", "Pixel 7 Pro", PIXEL10_PARTS, 33),
         DeviceProfile("bluejay", "Pixel 6a", listOf("boot", "dtbo", "vendor_boot", "vbmeta"), 37),
     ).associateBy { it.codename }
 
@@ -56,7 +62,7 @@ object Safety {
 
     /**
      * Reads META-INF/com/android/metadata out of a ROM zip without unpacking it,
-     * and refuses ROMs for another device or older than Android 17.
+     * and refuses ROMs for another device or older than that device's minimum Android.
      * Returns null if safe, or the reason it's blocked.
      */
     fun checkRomZip(ch: FileChannel, size: Long, dev: DeviceProfile): String? {
@@ -70,7 +76,7 @@ object Safety {
         val sdk = props["post-sdk-level"]?.toIntOrNull()
             ?: return "This ROM doesn't say its Android version, so bitFlash won't risk it."
         if (sdk < dev.minSdk) {
-            return "This ROM is Android SDK $sdk — older than Android 17 (SDK ${dev.minSdk}). That's the anti-rollback brick. Blocked."
+            return "This ROM is ${androidName(sdk)}, older than ${dev.minAndroid}, the oldest bitFlash allows on the ${dev.name}. Blocked."
         }
         return null
     }
@@ -147,7 +153,7 @@ object Safety {
     class StockInfo(val build: String, val patch: String, val sdk: Int, val timestamp: Long)
 
     /**
-     * Back to Stock only accepts Google's own FULL OTA for this exact phone, Android 17+.
+     * Back to Stock only accepts Google's own FULL OTA for this exact phone, at or above its minimum Android.
      * Returns the info, or throws SecurityException with the reason it's blocked.
      */
     fun checkStockOta(ch: FileChannel, size: Long, dev: DeviceProfile): StockInfo {
@@ -160,7 +166,7 @@ object Safety {
         if (!build.startsWith("google/")) throw SecurityException("This isn't an official Google build ($build). Back to Stock only takes Google's OTA.")
         if (props.containsKey("pre-build")) throw SecurityException("This is an incremental update. Pick the FULL OTA image from Google's page.")
         val sdk = props["post-sdk-level"]?.toIntOrNull() ?: throw SecurityException("This OTA doesn't say its Android version. Blocked.")
-        if (sdk < dev.minSdk) throw SecurityException("This stock build is Android SDK $sdk, older than Android 17. That's the anti-rollback brick. Blocked.")
+        if (sdk < dev.minSdk) throw SecurityException("This stock build is ${androidName(sdk)}, older than ${dev.minAndroid}, the oldest bitFlash allows on the ${dev.name}. Blocked.")
         if (locateZipEntry(ch, size, "payload.bin")?.method != 0) throw SecurityException("This zip has no payload.bin. Pick the FULL OTA.")
         return StockInfo(
             build = build.substringAfter(":").substringBefore("/").let { v -> "Android $v · " + build.split("/").getOrElse(3) { "" } },

@@ -407,7 +407,7 @@ object Flasher {
                     when (kind) {
                         "rom" -> {
                             Safety.checkRomZip(ch, size, dev)?.let { throw SecurityException(it) }
-                            log("ROM zip checked: built for ${dev.codename}, Android 17+ ✓")
+                            log("ROM zip checked: built for ${dev.codename}, ${dev.minAndroid}+ ✓")
                         }
                         "stock" -> {
                             val info = Safety.checkStockOta(ch, size, dev)
